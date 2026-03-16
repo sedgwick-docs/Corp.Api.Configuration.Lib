@@ -22,8 +22,7 @@ HTTP/Refit client library for accessing the Configuration API. This NuGet packag
 - [IConfigurationService](#iconfigurationservice)
   - [Get All Configurations](#get-all-configurations)
   - [Get Configuration by ID](#get-configuration-by-id)
-  - [Get Configurations by Application Name (Cached)](#get-configurations-by-application-name-cached)
-  - [Reset Cached Configuration](#reset-cached-configuration)
+  - [Get Configurations by Application Name](#get-configurations-by-application-name)
   - [Insert Configuration](#insert-configuration)
   - [Update Configuration](#update-configuration)
   - [Delete Configuration](#delete-configuration)
@@ -43,15 +42,12 @@ HTTP/Refit client library for accessing the Configuration API. This NuGet packag
   - [Get a Typed Value](#get-a-typed-value)
   - [Get a Typed Value with Default](#get-a-typed-value-with-default)
   - [Get All Configurations](#get-all-configurations-1)
-  - [Refresh Cache](#refresh-cache)
   - [Check if Key Exists](#check-if-key-exists)
 - [Entity Models](#entity-models)
   - [Application](#application)
   - [Configuration](#configuration-1)
-- [Caching](#caching)
-- [HybridCache](#hybridcache)
-- [Cache Behavior Summary](#cache-behavior-summary)
-- [Load-Balanced Environments](#load-balanced-environments)
+- [Startup Configuration Loading](#startup-configuration-loading)
+- [Method Behavior Summary](#method-behavior-summary)
 - [Logging](#logging)
 - [Error Handling](#error-handling)
   - [Refit API Exceptions](#refit-api-exceptions)
@@ -60,7 +56,7 @@ HTTP/Refit client library for accessing the Configuration API. This NuGet packag
 - [Troubleshooting](#troubleshooting)
   - [Configuration Errors](#configuration-errors)
   - [Certificate Errors](#certificate-errors)
-  - [Cache Issues](#cache-issues)
+  - [Stale Configuration Data](#stale-configuration-data)
 - [API Reference Quick Links](#api-reference-quick-links)
   - [Configuration Endpoints](#configuration-endpoints)
   - [Application Endpoints](#application-endpoints)
@@ -73,7 +69,7 @@ HTTP/Refit client library for accessing the Configuration API. This NuGet packag
 
 ## Overview
 
-This library is designed for **web applications that need to access centralized configuration settings** via HTTP. It uses [Refit](https://github.com/reactiveui/refit) for type-safe HTTP client generation and includes built-in caching using `HybridCache` for optimal performance with stampede protection.
+This library is designed for **web applications that need to access centralized configuration settings** via HTTP. It uses [Refit](https://github.com/reactiveui/refit) for type-safe HTTP client generation and loads configuration key-value pairs into `IConfiguration` at startup.
 
 > **Architecture Note:** In our infrastructure, web applications do not have direct database access. All configuration data must be accessed through the Configuration API using this library.
 
@@ -93,13 +89,11 @@ Install-Package Corp.Api.Configuration.Lib
 
 - .NET 10.0 or later
 - Access to the Configuration API endpoint
-- Valid client certificate (.pfx) for API authentication
-- AES-encrypted certificate password using `Corp.Lib.Cryptography.Aes`
+- Valid client certificate (.pfx file or thumbprint from local machine store) for API authentication
+- AES-encrypted certificate password using `Corp.Lib.Cryptography.Aes` (when using .pfx file)
 - Required NuGet packages (installed automatically):
-  - `Corp.Lib.Cryptography` (v10.0.1)
-  - `Corp.Lib.DistributedCache` (v10.0.10)
-  - `Corp.Lib.Refit` (v10.0.8)
-  - `Microsoft.Extensions.Caching.Hybrid` (v10.2.0)
+  - `Corp.Lib.Cryptography` (v10.1.1)
+  - `Corp.Lib.Refit` (v10.1.5)
 
 ## Configuration
 
@@ -107,18 +101,34 @@ Install-Package Corp.Api.Configuration.Lib
 
 Add the following configuration to your `appsettings.json`:
 
+**Using certificate file (.pfx):**
+
 ```json
 {
   "TargetedVoyagerInstance": "MyInstance",
   "TargetedVoyagerEnvironment": "Development",
   "ApplicationName": "MyApplicationName",
-  "CacheExpirationInDays": 1,
-  
+
   "MyInstance.Development.Corp.Api.Configuration.Url": "https://config-api.example.com",
   "MyInstance.Development.Corp.Api.Configuration.CertificatePath": "C:\\Certificates\\client.pfx",
   "MyInstance.Development.Corp.Api.Configuration.Password": "AES-encrypted-password-here"
 }
 ```
+
+**Using certificate thumbprint (alternative):**
+
+```json
+{
+  "TargetedVoyagerInstance": "MyInstance",
+  "TargetedVoyagerEnvironment": "Development",
+  "ApplicationName": "MyApplicationName",
+
+  "MyInstance.Development.Corp.Api.Configuration.Url": "https://config-api.example.com",
+  "MyInstance.Development.Corp.Api.Configuration.CertificateThumbprint": "your-certificate-thumbprint"
+}
+```
+
+> **Note:** When `CertificateThumbprint` is provided, it takes precedence and the certificate is loaded from the local machine store. When using `CertificatePath` and `Password`, the password must be AES-encrypted.
 
 ### Configuration Keys Explained
 
@@ -128,9 +138,11 @@ Add the following configuration to your `appsettings.json`:
 | `TargetedVoyagerEnvironment` | The environment (Development, Staging, Production) | Yes |
 | `ApplicationName` | The name of the application (used to fetch configurations from the API) | Yes |
 | `{Instance}.{Environment}.Corp.Api.Configuration.Url` | The base URL of the Configuration API | Yes |
-| `{Instance}.{Environment}.Corp.Api.Configuration.CertificatePath` | Full path to the client certificate (.pfx file) | Yes |
-| `{Instance}.{Environment}.Corp.Api.Configuration.Password` | AES-encrypted password for the certificate | Yes |
-| `CacheExpirationInDays` | Number of days to cache configuration data (default: 1) | No |
+| `{Instance}.{Environment}.Corp.Api.Configuration.CertificateThumbprint` | Certificate thumbprint from local machine store | Conditional* |
+| `{Instance}.{Environment}.Corp.Api.Configuration.CertificatePath` | Full path to the client certificate (.pfx file) | Conditional* |
+| `{Instance}.{Environment}.Corp.Api.Configuration.Password` | AES-encrypted password for the certificate | Conditional* |
+
+\* Provide **either** `CertificateThumbprint` **or** both `CertificatePath` and `Password`. Thumbprint takes precedence if both are provided.
 
 ### Encrypting the Certificate Password
 
@@ -171,9 +183,9 @@ var app = builder.Build();
 
 The `AddConfigurationApiAndLoadConfigurations()` extension method:
 - Reads `TargetedVoyagerInstance`, `TargetedVoyagerEnvironment`, and `ApplicationName` from appsettings.json
-- Constructs configuration keys using the pattern `{Instance}.{Environment}.{ApplicationName}.*`
-- Registers Refit HTTP clients with certificate-based authentication
-- Configures `HybridCache` with an in-memory distributed cache (L1 + L2 caching)
+- Constructs configuration keys using the pattern `{Instance}.{Environment}.Corp.Api.Configuration.*`
+- Registers Refit HTTP clients with certificate-based authentication (thumbprint or path/password)
+- Registers `IConfigurationAccessor` as a singleton for runtime configuration access
 - Loads configuration key-value pairs from the API into the application's `IConfiguration`
 
 ## Available Services
@@ -182,8 +194,8 @@ The library provides four main services:
 
 | Service | Description |
 |---------|-------------|
-| `IConfigurationAccessor` | **Recommended** - Cached access to configuration values throughout the application lifecycle |
-| `IConfigurationService` | CRUD operations for configuration key-value pairs with caching support |
+| `IConfigurationAccessor` | **Recommended** - Access to configuration values throughout the application lifecycle with typed value support |
+| `IConfigurationService` | CRUD operations for configuration key-value pairs |
 | `IApplicationService` | CRUD operations for application management |
 | `IHeartbeatService` | Health check and diagnostic operations |
 
@@ -337,18 +349,14 @@ else
 
 **Returns:** `ApiResponse<Configuration?>`
 
-### Get Configurations by Application Name (Cached)
+### Get Configurations by Application Name
 
-Retrieves all configuration settings for a specific application. Results are **cached using `HybridCache`** (L1 in-memory + L2 distributed). The cache duration is configurable via the `CacheExpirationInDays` setting (default: 14 days).
+Retrieves all configuration settings for a specific application.
 
-> **Note:** This method returns `List<Configuration>?` directly (not wrapped in `ApiResponse`) because the cached content is returned, not the HTTP response metadata.
+> **Note:** This method returns `List<Configuration>?` directly (not wrapped in `ApiResponse`) as it unwraps the API response content.
 
 ```csharp
-// First call: fetches from API and caches the result
 List<Configuration>? configs = await _configurationService.GetByApplicationNameAsync("MyApp");
-
-// Subsequent calls within the cache duration: returns cached data (no API call)
-List<Configuration>? cachedConfigs = await _configurationService.GetByApplicationNameAsync("MyApp");
 
 if (configs != null)
 {
@@ -361,27 +369,7 @@ if (configs != null)
 
 **API Endpoint:** `GET /Configuration/GetByApplicationName/{applicationName}`
 
-**Returns:** `List<Configuration>?` (cached content)
-
-**Cache Key Format:** `Corp.Api.Configuration.Lib.Configurations.{applicationName}`
-
-### Reset Cached Configuration
-
-Invalidates the cache for the specified application and reloads fresh data from the API. Use this method after updating configurations to ensure consumers get the latest values.
-
-> **Note:** This method returns `List<Configuration>?` directly (not wrapped in `ApiResponse`) because the cached content is returned.
-
-```csharp
-// After updating configurations, reset the cache to reload fresh data
-List<Configuration>? freshConfigs = await _configurationService.ResetCachedConfigurationAsync("MyApp");
-
-Console.WriteLine($"Reloaded {freshConfigs?.Count ?? 0} configurations");
-```
-
-**Returns:** `List<Configuration>?` (fresh cached content)
-
-**Cache Duration:** Configurable via `CacheExpirationInDays` in app configuration (default: 1 day)
-```
+**Returns:** `List<Configuration>?`
 
 ### Insert Configuration
 
@@ -436,9 +424,6 @@ if (getResponse.IsSuccessStatusCode && getResponse.Content != null)
     if (updateResponse.IsSuccessStatusCode && updateResponse.Content > 0)
     {
         Console.WriteLine("Configuration updated successfully");
-        
-        // Don't forget to reset the cache if needed
-        await _configurationService.ResetCachedConfigurationAsync("MyApp");
     }
 }
 ```
@@ -652,23 +637,22 @@ else
 
 ## IConfigurationAccessor (Recommended)
 
-`IConfigurationAccessor` provides **cached access to configuration values throughout the application lifecycle**. This is the **recommended way** to access configuration values as it leverages `HybridCache` for optimal performance with stampede protection.
+`IConfigurationAccessor` provides **convenient access to configuration values throughout the application lifecycle**. This is the **recommended way** to access configuration values as it provides typed value support via `IParsable<T>` and encapsulates the API calls behind a simple key-value interface.
 
 ### Why Use IConfigurationAccessor
 
 When you call `AddConfigurationApiAndLoadConfigurations()`, configurations are loaded into `IConfiguration` at startup. However, this creates a **static copy** that:
 - Never updates until the application restarts
-- Doesn't benefit from HybridCache after the initial load
 - Cannot reflect configuration changes made during runtime
 
-`IConfigurationAccessor` solves these problems:
+`IConfigurationAccessor` solves these problems by fetching fresh data from the API on each call:
 
 | Feature | `IConfiguration` (Startup Load) | `IConfigurationAccessor` |
 |---------|--------------------------------|--------------------------|
-| Cache used | Only at startup | Every access |
-| Runtime updates | ❌ Requires restart | ✅ Call `RefreshAsync()` |
-| Stampede protection | ❌ Only startup | ✅ Throughout lifecycle |
+| Data freshness | Snapshot at startup | Live from API |
+| Runtime updates | ❌ Requires restart | ✅ Always current |
 | Type conversion | Manual parsing | Built-in with `IParsable<T>` |
+| Key-value lookup | Flat key access | Application-scoped access |
 
 ### Dependency Injection
 
@@ -834,49 +818,6 @@ Task<IReadOnlyDictionary<string, string>> GetAllAsync(string applicationName);
 
 **Returns:** A dictionary of all configuration key-value pairs, or an empty dictionary if none found.
 
-### Refresh Cache
-
-Invalidates the cache for the specified application and reloads fresh data from the API. Use this method after configuration changes to ensure all consumers get updated values.
-
-```csharp
-// After updating configurations via IConfigurationService
-var updateResponse = await _configurationService.UpdateAsync(config);
-
-if (updateResponse.IsSuccessStatusCode)
-{
-    // Refresh the cache so IConfigurationAccessor returns updated values
-    await _config.RefreshAsync("MyApp");
-    
-    Console.WriteLine("Configuration updated and cache refreshed");
-}
-
-// You can also refresh on a schedule or trigger
-public class ConfigurationRefreshBackgroundService : BackgroundService
-{
-    private readonly IConfigurationAccessor _config;
-    private readonly TimeSpan _refreshInterval = TimeSpan.FromHours(1);
-
-    public ConfigurationRefreshBackgroundService(IConfigurationAccessor config)
-    {
-        _config = config;
-    }
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            await Task.Delay(_refreshInterval, stoppingToken);
-            await _config.RefreshAsync("MyApp");
-        }
-    }
-}
-```
-
-**Method Signature:**
-```csharp
-Task RefreshAsync(string applicationName);
-```
-
 ### Check if Key Exists
 
 Checks whether a configuration key exists for the specified application without retrieving its value.
@@ -935,21 +876,21 @@ public class EmailService
         string smtpHost = await _config.GetValueAsync(AppName, "SmtpHost", "localhost");
         int smtpPort = await _config.GetValueAsync(AppName, "SmtpPort", 587);
         bool useSsl = await _config.GetValueAsync(AppName, "SmtpUseSsl", true);
-        
+
         // Get optional credentials
         string? username = await _config.GetValueAsync(AppName, "SmtpUsername");
         string? password = await _config.GetValueAsync(AppName, "SmtpPassword");
-        
+
         // Get sender information
         string fromAddress = await _config.GetValueAsync(AppName, "FromAddress", "noreply@example.com");
         string fromName = await _config.GetValueAsync(AppName, "FromName", "System");
-        
+
         // Check for feature flags
         bool enableEmailLogging = await _config.GetValueAsync(AppName, "EnableEmailLogging", false);
-        
+
         // Get rate limiting settings
         int maxEmailsPerMinute = await _config.GetValueAsync(AppName, "MaxEmailsPerMinute", 60);
-        
+
         if (enableEmailLogging)
         {
             _logger.LogInformation("Sending email to {To} via {Host}:{Port}", to, smtpHost, smtpPort);
@@ -958,12 +899,6 @@ public class EmailService
         // ... send email logic ...
 
         return true;
-    }
-
-    public async Task ReloadConfigurationAsync()
-    {
-        await _config.RefreshAsync(AppName);
-        _logger.LogInformation("Email service configuration reloaded");
     }
 }
 ```
@@ -1008,6 +943,7 @@ public class Configuration
     public int ApplicationId { get; set; }    // Required, FK to Application
     public string Key { get; set; }           // Required, max 100 chars
     public string Value { get; set; }         // Required
+    public string? EncryptionType { get; set; } // Optional, max 50 chars
     public DateTime CreatedOn { get; set; }   // Auto-set by database
     public string CreatedBy { get; set; }     // Required on insert
     public DateTime? ModifiedOn { get; set; } // Auto-set by database on update
@@ -1017,101 +953,27 @@ public class Configuration
 
 ---
 
-## Caching
+## Startup Configuration Loading
 
-### HybridCache
+When `AddConfigurationApiAndLoadConfigurations()` is called, the library loads configuration key-value pairs from the API and adds them to the application's `IConfiguration` as an in-memory collection. This allows you to access configuration values via standard `IConfiguration` patterns at startup.
 
-This library uses `Microsoft.Extensions.Caching.Hybrid.HybridCache` for caching, which provides:
+For runtime access with typed value support, use `IConfigurationAccessor` instead, which fetches fresh data from the API on each call.
 
-- **Two-tier caching (L1 + L2):** Fast in-memory cache (L1) backed by a distributed cache (L2)
-- **Stampede protection:** Prevents multiple concurrent requests from all hitting the API when the cache expires
-- **Automatic serialization:** No manual JSON serialization/deserialization required
-- **Simplified API:** Uses `GetOrCreateAsync` pattern for cleaner code
+### Method Behavior Summary
 
-By default, the library configures an in-memory distributed cache as L2, which is suitable for single-server deployments.
+| Method | Service | Returns |
+|--------|---------|---------|
+| `GetAllAsync()` | `IConfigurationService` | `ApiResponse<List<Configuration>?>` |
+| `GetByIdAsync(int)` | `IConfigurationService` | `ApiResponse<Configuration?>` |
+| `GetByApplicationNameAsync(string)` | `IConfigurationService` | `List<Configuration>?` |
+| `InsertAsync()` | `IConfigurationService` | `ApiResponse<int>` |
+| `UpdateAsync()` | `IConfigurationService` | `ApiResponse<int>` |
+| `DeleteAsync(int)` | `IConfigurationService` | `ApiResponse<int>` |
+| `GetValueAsync(...)` | `IConfigurationAccessor` | `string?`, `string`, `T?`, or `T` |
+| `GetAllAsync(string)` | `IConfigurationAccessor` | `IReadOnlyDictionary<string, string>` |
+| `ContainsKeyAsync(...)` | `IConfigurationAccessor` | `bool` |
 
-### Cache Behavior Summary
-
-| Method | Cached | Cache Duration | Returns |
-|--------|--------|----------------|--------|
-| `GetAllAsync()` | No | - | `ApiResponse<List<Configuration>?>` |
-| `GetByIdAsync(int)` | No | - | `ApiResponse<Configuration?>` |
-| `GetByApplicationNameAsync(string)` | **Yes** | Configurable (default: 1 day) | `List<Configuration>?` |
-| `ResetCachedConfigurationAsync(string)` | Invalidates & reloads | Configurable (default: 1 day) | `List<Configuration>?` |
-| `InsertAsync()` | No | - | `ApiResponse<int>` |
-| `UpdateAsync()` | No | - | `ApiResponse<int>` |
-| `DeleteAsync(int)` | No | - | `ApiResponse<int>` |
-
-> **Note:** Cached methods return the content directly (`List<Configuration>?`) rather than `ApiResponse<T>` because the cache stores the deserialized content, not the HTTP response metadata.
-
-> **Important:** After calling `InsertAsync()`, `UpdateAsync()`, or `DeleteAsync()`, you should call `ResetCachedConfigurationAsync()` to ensure cached data is refreshed.
-
-### Load-Balanced Environments
-
-For load-balanced or multi-server environments, configure a distributed cache (L2) **before** calling `AddConfigurationApiAndLoadConfigurations()` to ensure cache consistency across all servers. `HybridCache` will automatically use it as the secondary cache.
-
-#### Redis (Recommended)
-
-```bash
-dotnet add package Microsoft.Extensions.Caching.StackExchangeRedis
-```
-
-```csharp
-using Corp.Api.Configuration.Lib.Extensions;
-
-var builder = WebApplication.CreateBuilder(args);
-
-// Configure Redis BEFORE AddConfigurationApiAndLoadConfigurations()
-// HybridCache will use this as L2 cache
-builder.Services.AddStackExchangeRedisCache(options =>
-{
-    options.Configuration = "localhost:6379";
-    options.InstanceName = "ConfigApi_";
-});
-
-// HybridCache will use Redis as L2, with in-memory as L1
-builder.AddConfigurationApiAndLoadConfigurations();
-
-var app = builder.Build();
-```
-
-#### SQL Server
-
-```bash
-dotnet add package Microsoft.Extensions.Caching.SqlServer
-```
-
-```csharp
-using Corp.Api.Configuration.Lib.Extensions;
-
-var builder = WebApplication.CreateBuilder(args);
-
-// Configure SQL Server cache BEFORE AddConfigurationApiAndLoadConfigurations()
-builder.Services.AddDistributedSqlServerCache(options =>
-{
-    options.ConnectionString = builder.Configuration.GetConnectionString("CacheDb");
-    options.SchemaName = "dbo";
-    options.TableName = "ConfigurationCache";
-});
-
-// HybridCache will use SQL Server as L2, with in-memory as L1
-builder.AddConfigurationApiAndLoadConfigurations();
-
-var app = builder.Build();
-```
-
-Create the cache table using:
-
-```sql
-CREATE TABLE [dbo].[ConfigurationCache] (
-    [Id] NVARCHAR(449) NOT NULL PRIMARY KEY,
-    [Value] VARBINARY(MAX) NOT NULL,
-    [ExpiresAtTime] DATETIMEOFFSET NOT NULL,
-    [SlidingExpirationInSeconds] BIGINT NULL,
-    [AbsoluteExpiration] DATETIMEOFFSET NULL
-);
-CREATE NONCLUSTERED INDEX [Index_ExpiresAtTime] ON [dbo].[ConfigurationCache] ([ExpiresAtTime]);
-```
+> **Note:** `IConfigurationService.GetByApplicationNameAsync` returns the content directly (`List<Configuration>?`) rather than `ApiResponse<T>` as the response is unwrapped for convenience.
 
 ---
 
@@ -1179,13 +1041,6 @@ using Corp.Api.Configuration.Obj.Entities;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Optional: Configure Redis for load-balanced environments
-// builder.Services.AddStackExchangeRedisCache(options =>
-// {
-//     options.Configuration = "localhost:6379";
-//     options.InstanceName = "ConfigApi_";
-// });
-
 // Register Configuration API services and load configurations
 builder.AddConfigurationApiAndLoadConfigurations();
 
@@ -1221,7 +1076,7 @@ app.MapGet("/config/{appName}", async (
         return Results.NotFound($"Application '{appName}' not found");
     }
 
-    // Get all configurations using IConfigurationAccessor (cached)
+    // Get all configurations using IConfigurationAccessor
     var configs = await configAccessor.GetAllAsync(appName);
     
     return Results.Ok(new
@@ -1230,16 +1085,6 @@ app.MapGet("/config/{appName}", async (
         Configurations = configs,
         Count = configs.Count
     });
-});
-
-// Example: Refresh configuration cache (useful after updates)
-app.MapPost("/config/{appName}/refresh", async (
-    string appName,
-    IConfigurationAccessor configAccessor) =>
-{
-    await configAccessor.RefreshAsync(appName);
-    
-    return Results.Ok(new { Message = $"Cache refreshed for {appName}" });
 });
 
 // Example: CRUD operations using IConfigurationService
@@ -1252,10 +1097,6 @@ app.MapPost("/config", async (
     
     if (response.IsSuccessStatusCode)
     {
-        // Refresh the cache so IConfigurationAccessor sees the new value
-        // Note: You'd need to resolve the application name from ApplicationId
-        // await configAccessor.RefreshAsync("MyApp");
-        
         return Results.Created($"/config/{response.Content}", new { Id = response.Content });
     }
     
@@ -1320,20 +1161,11 @@ app.Run();
 3. Check that the application has read permissions on the certificate file
 4. Verify the certificate is not expired
 
-### Cache Issues
+### Stale Configuration Data
 
-**Issue:** Configuration changes not reflected across servers
+**Issue:** Configuration changes not reflected in the application
 
-**Solution:** Configure Redis or SQL Server distributed cache for load-balanced environments. The default in-memory cache is not shared across servers.
-
-**Issue:** Stale configuration data
-
-**Solution:** Call `ResetCachedConfigurationAsync()` after making changes:
-
-```csharp
-await _configurationService.UpdateAsync(config);
-await _configurationService.ResetCachedConfigurationAsync("MyApp");
-```
+**Solution:** The startup load via `AddConfigurationApiAndLoadConfigurations()` creates a static copy in `IConfiguration` that does not update at runtime. Use `IConfigurationAccessor` instead, which fetches fresh data from the API on each call. Alternatively, restart the application to reload the startup configuration.
 
 ---
 
@@ -1373,10 +1205,10 @@ await _configurationService.ResetCachedConfigurationAsync("MyApp");
 
 | Version | Changes |
 |---------|---------|
-| 10.0.28 | Code quality improvements: fixed inconsistent `ConfigureAwait` usage, updated cache expiration default to 1 day, `ConfigurationAccessor` now reads `CacheExpirationInDays` from configuration for consistency with `ConfigurationService`. |
-| 10.0.5 | Made cache expiration configurable via `CacheExpirationInDays` setting. |
-| 10.0.4 | Added `IConfigurationAccessor` for cached runtime configuration access with typed value support. This is now the recommended way to access configuration values throughout the application lifecycle. |
-| 10.0.3 | Updated all service methods to return `ApiResponse<T>` for access to HTTP response metadata. Migrated from `IDistributedCache` to `HybridCache` for improved caching with stampede protection. |
+| 10.2.1 | Removed `HybridCache` dependency and caching layer. `IConfigurationAccessor` now fetches directly from the API. Added certificate thumbprint authentication support. Added `EncryptionType` property to `Configuration` entity. Updated `Corp.Lib.Cryptography` to v10.1.1 and `Corp.Lib.Refit` to v10.1.5. |
+| 10.0.28 | Code quality improvements: fixed inconsistent `ConfigureAwait` usage. |
+| 10.0.4 | Added `IConfigurationAccessor` for runtime configuration access with typed value support. This is now the recommended way to access configuration values throughout the application lifecycle. |
+| 10.0.3 | Updated all service methods to return `ApiResponse<T>` for access to HTTP response metadata. |
 | 10.0.0-beta-2 | Initial version targeting .NET 10 |
 
 ---
@@ -1388,5 +1220,4 @@ Copyright © Sedgwick Consumer Claims. All rights reserved.
 ## See Also
 
 - [Corp.Api.Configuration.Obj](../Corp.Api.Configuration.Obj/README.md) - Entity models and DTOs
-- [Microsoft HybridCache Documentation](https://learn.microsoft.com/en-us/aspnet/core/performance/caching/hybrid) - Learn more about HybridCache
 - [Refit Documentation](https://github.com/reactiveui/refit) - Type-safe REST library for .NET
