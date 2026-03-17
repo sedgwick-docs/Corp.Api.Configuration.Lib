@@ -1,6 +1,6 @@
 # Corp.Api.Configuration.Lib
 
-HTTP/Refit client library for accessing the Configuration API. This NuGet package provides a convenient way for web applications to interact with the Configuration API over HTTP using certificate-based authentication.
+HTTP/Refit client library for accessing the Configuration API. This NuGet package provides a convenient way for web applications, Worker Services, and console applications to interact with the Configuration API over HTTP using certificate-based authentication.
 
 ## Table of Contents
 
@@ -69,7 +69,7 @@ HTTP/Refit client library for accessing the Configuration API. This NuGet packag
 
 ## Overview
 
-This library is designed for **web applications that need to access centralized configuration settings** via HTTP. It uses [Refit](https://github.com/reactiveui/refit) for type-safe HTTP client generation and loads configuration key-value pairs into `IConfiguration` at startup.
+This library is designed for **applications that need to access centralized configuration settings** via HTTP, including web applications, Worker Services, and console applications. It uses [Refit](https://github.com/reactiveui/refit) for type-safe HTTP client generation and loads configuration key-value pairs into `IConfiguration` at startup.
 
 > **Architecture Note:** In our infrastructure, web applications do not have direct database access. All configuration data must be accessed through the Configuration API using this library.
 
@@ -170,6 +170,8 @@ set MyInstance.Development.Corp.Api.Configuration.Password=AES-encrypted-passwor
 
 Register the services in your `Program.cs`:
 
+**Web Applications:**
+
 ```csharp
 using Corp.Api.Configuration.Lib.Extensions;
 
@@ -179,6 +181,19 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddConfigurationApiAndLoadConfigurations();
 
 var app = builder.Build();
+```
+
+**Worker Services / Console Applications:**
+
+```csharp
+using Corp.Api.Configuration.Lib.Extensions;
+
+var builder = Host.CreateApplicationBuilder(args);
+
+// Add Configuration API services
+builder.AddConfigurationApiAndLoadConfigurations();
+
+var host = builder.Build();
 ```
 
 The `AddConfigurationApiAndLoadConfigurations()` extension method:
@@ -1034,6 +1049,8 @@ catch (HttpRequestException ex)
 
 ## Complete Example
 
+### Web Application
+
 ```csharp
 using Corp.Api.Configuration.Lib.Extensions;
 using Corp.Api.Configuration.Lib.Services.Interfaces;
@@ -1122,6 +1139,52 @@ app.MapGet("/health", async (IHeartbeatService heartbeat) =>
 app.Run();
 ```
 
+### Worker Service / Console Application
+
+```csharp
+using Corp.Api.Configuration.Lib.Extensions;
+using Corp.Api.Configuration.Lib.Services.Interfaces;
+
+var builder = Host.CreateApplicationBuilder(args);
+
+// Register Configuration API services and load configurations
+builder.AddConfigurationApiAndLoadConfigurations();
+
+// Register your hosted service
+builder.Services.AddHostedService<MyWorker>();
+
+var host = builder.Build();
+host.Run();
+```
+
+```csharp
+using Corp.Api.Configuration.Lib.Services.Interfaces;
+
+public class MyWorker : BackgroundService
+{
+    private readonly IConfigurationAccessor _config;
+    private readonly ILogger<MyWorker> _logger;
+
+    public MyWorker(IConfigurationAccessor config, ILogger<MyWorker> logger)
+    {
+        _config = config;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            int interval = await _config.GetValueAsync("MyWorkerApp", "PollingIntervalSeconds", 60);
+
+            _logger.LogInformation("Worker running with polling interval: {Interval}s", interval);
+
+            await Task.Delay(TimeSpan.FromSeconds(interval), stoppingToken);
+        }
+    }
+}
+```
+
 ---
 
 ## Troubleshooting
@@ -1205,6 +1268,7 @@ app.Run();
 
 | Version | Changes |
 |---------|---------|
+| 10.2.2 | Added `HostApplicationBuilder` overload for `AddConfigurationApiAndLoadConfigurations()` to support Worker Services, console applications, and other non-web hosts. |
 | 10.2.1 | Removed `HybridCache` dependency and caching layer. `IConfigurationAccessor` now fetches directly from the API. Added certificate thumbprint authentication support. Added `EncryptionType` property to `Configuration` entity. Updated `Corp.Lib.Cryptography` to v10.1.1 and `Corp.Lib.Refit` to v10.1.5. |
 | 10.0.28 | Code quality improvements: fixed inconsistent `ConfigureAwait` usage. |
 | 10.0.4 | Added `IConfigurationAccessor` for runtime configuration access with typed value support. This is now the recommended way to access configuration values throughout the application lifecycle. |
